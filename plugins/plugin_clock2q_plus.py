@@ -1,11 +1,18 @@
 from __future__ import annotations
 
-from collections import deque
+from collections import OrderedDict
 
 from libcachesim import CommonCacheParams, Request
 
 
 class Clock2QPlusCache:
+    """Clock2Q+ (arXiv:2511.21958) in Python.
+
+    Hot paths avoid O(n) scans: running byte totals for main/small, OrderedDict
+    queues for O(1) removal and clock rotation, OrderedDict ghost for O(1) ghost
+    hit removal, and early exit when resolving the correlation window.
+    """
+
     __slots__ = (
         "cache_size",
         "small_max",
@@ -13,15 +20,16 @@ class Clock2QPlusCache:
         "ghost_max",
         "corr_win_bytes",
         "move_to_main_threshold",
-        "small_q",
-        "main_q",
-        "ghost_q",
+        "small_od",
+        "main_od",
+        "ghost_od",
         "in_small",
         "in_main",
         "sizes",
         "freq",
-        "ghost_sizes",
         "ghost_bytes",
+        "small_bytes_occupied",
+        "main_bytes_occupied",
         "has_evicted",
     )
 
@@ -32,66 +40,60 @@ class Clock2QPlusCache:
         ghost_size_ratio: float = 0.50,
         correlation_window_of_small: float = 0.50,
         move_to_main_threshold: int = 1,
-    ):
+    ) -> None:
         self.cache_size = cache_size
         self.move_to_main_threshold = move_to_main_threshold
         self.small_max = max(1, int(cache_size * small_size_ratio))
         self.main_max = max(1, cache_size - self.small_max)
         self.ghost_max = int(cache_size * ghost_size_ratio)
-        # Paper: correlation window = 50% of small FIFO = 5% of cache (bytes).
         self.corr_win_bytes = max(0, int(self.small_max * correlation_window_of_small))
 
-        self.small_q: deque[int] = deque()
-        self.main_q: deque[int] = deque()
-        self.ghost_q: deque[int] = deque()
+        self.small_od: OrderedDict[int, None] = OrderedDict()
+        self.main_od: OrderedDict[int, None] = OrderedDict()
+        self.ghost_od: OrderedDict[int, int] = OrderedDict()
         self.in_small: set[int] = set()
         self.in_main: set[int] = set()
         self.sizes: dict[int, int] = {}
         self.freq: dict[int, int] = {}
-        self.ghost_sizes: dict[int, int] = {}
         self.ghost_bytes = 0
+        self.small_bytes_occupied = 0
+        self.main_bytes_occupied = 0
         self.has_evicted = False
 
-    def _small_bytes(self) -> int:
-        return sum(self.sizes[oid] for oid in self.in_small)
-
-    def _main_bytes(self) -> int:
-        return sum(self.sizes[oid] for oid in self.in_main)
-
-    def _small_byte_offset_from_head(self, oid: int) -> int:
+    def _small_inside_correlation_window(self, oid: int) -> bool:
+        """True iff oid is in the newest corr_win_bytes of the small queue (suppress ref)."""
         n = 0
-        for x in self.small_q:
+        cw = self.corr_win_bytes
+        for x in reversed(self.small_od):
             if x == oid:
-                return n
+                return n < cw
             n += self.sizes[x]
-        return -1
+            if n >= cw:
+                return False
+        return False  # oid not in queue (should not happen if in_small)
 
     def _ghost_remove_id(self, obj_id: int) -> bool:
-        if obj_id not in self.ghost_sizes:
+        if obj_id not in self.ghost_od:
             return False
-        sz = self.ghost_sizes.pop(obj_id)
-        self.ghost_q.remove(obj_id)
+        sz = self.ghost_od.pop(obj_id)
         self.ghost_bytes -= sz
         return True
 
     def _ghost_insert(self, obj_id: int, sz: int) -> None:
         if self.ghost_max <= 0:
             return
-        while self.ghost_bytes + sz > self.ghost_max and self.ghost_q:
-            old = self.ghost_q.popleft()
-            self.ghost_bytes -= self.ghost_sizes.pop(old)
-        self.ghost_q.append(obj_id)
-        self.ghost_sizes[obj_id] = sz
+        if obj_id in self.ghost_od:
+            self.ghost_bytes -= self.ghost_od.pop(obj_id)
+        while self.ghost_bytes + sz > self.ghost_max and self.ghost_od:
+            _, old_sz = self.ghost_od.popitem(last=False)
+            self.ghost_bytes -= old_sz
+        self.ghost_od[obj_id] = sz
         self.ghost_bytes += sz
 
     def on_hit(self, req: Request) -> None:
         oid = req.obj_id
         if oid in self.in_small:
-            off = self._small_byte_offset_from_head(oid)
-            if off < 0:
-                return
-            # In correlation window (prefix from head): do not set ref.
-            if off < self.corr_win_bytes:
+            if self._small_inside_correlation_window(oid):
                 return
             self.freq[oid] = self.move_to_main_threshold
             return
@@ -105,14 +107,17 @@ class Clock2QPlusCache:
         oid = req.obj_id
         hit_ghost = self._ghost_remove_id(oid)
 
+        if hit_ghost:
+            self._admit_main(oid, req.obj_size)
+            self.freq[oid] = 0
+            return
+
         if req.obj_size >= self.small_max:
             self._admit_main(oid, req.obj_size)
             self.freq[oid] = 0
             return
 
-        if hit_ghost:
-            self._admit_main(oid, req.obj_size)
-        elif not self.has_evicted and self._small_bytes() >= self.small_max:
+        if not self.has_evicted and self.small_bytes_occupied >= self.small_max:
             self._admit_main(oid, req.obj_size)
         else:
             self._admit_small(oid, req.obj_size)
@@ -121,13 +126,15 @@ class Clock2QPlusCache:
 
     def _admit_small(self, oid: int, sz: int) -> None:
         self.sizes[oid] = sz
-        self.small_q.append(oid)
+        self.small_od[oid] = None
         self.in_small.add(oid)
+        self.small_bytes_occupied += sz
 
     def _admit_main(self, oid: int, sz: int) -> None:
         self.sizes[oid] = sz
-        self.main_q.append(oid)
+        self.main_od[oid] = None
         self.in_main.add(oid)
+        self.main_bytes_occupied += sz
 
     def evict(self, req: Request) -> int:
         if not self.in_small and not self.in_main:
@@ -135,24 +142,28 @@ class Clock2QPlusCache:
 
         self.has_evicted = True
 
-        if self._main_bytes() > self.main_max or not self.in_small:
+        if self.main_bytes_occupied > self.main_max or not self.in_small:
             return self._evict_main_once()
         return self._evict_small_once()
 
     def _evict_small_once(self) -> int:
-        while self.small_q:
-            oid = self.small_q[0]
+        while self.small_od:
+            oid = next(iter(self.small_od))
             f = self.freq.get(oid, 0)
             if f >= self.move_to_main_threshold:
-                self.small_q.popleft()
+                self.small_od.popitem(last=False)
                 self.in_small.discard(oid)
-                self.main_q.append(oid)
+                sz = self.sizes[oid]
+                self.small_bytes_occupied -= sz
+                self.main_od[oid] = None
                 self.in_main.add(oid)
+                self.main_bytes_occupied += sz
                 continue
 
-            self.small_q.popleft()
+            self.small_od.popitem(last=False)
             self.in_small.discard(oid)
             sz = self.sizes.pop(oid)
+            self.small_bytes_occupied -= sz
             del self.freq[oid]
             self._ghost_insert(oid, sz)
             return oid
@@ -160,18 +171,18 @@ class Clock2QPlusCache:
         return self._evict_main_once()
 
     def _evict_main_once(self) -> int:
-        while self.main_q:
-            oid = self.main_q[0]
+        while self.main_od:
+            oid = next(iter(self.main_od))
             f = self.freq.get(oid, 0)
             if f >= 1:
-                self.main_q.popleft()
-                self.main_q.append(oid)
+                self.main_od.move_to_end(oid)
                 self.freq[oid] = min(f, 3) - 1
                 continue
 
-            self.main_q.popleft()
+            self.main_od.popitem(last=False)
             self.in_main.discard(oid)
-            del self.sizes[oid]
+            sz = self.sizes.pop(oid)
+            self.main_bytes_occupied -= sz
             del self.freq[oid]
             return oid
 
@@ -179,14 +190,16 @@ class Clock2QPlusCache:
 
     def on_remove(self, obj_id: int) -> None:
         if obj_id in self.in_small:
-            self.small_q.remove(obj_id)
+            del self.small_od[obj_id]
             self.in_small.discard(obj_id)
-            del self.sizes[obj_id]
+            sz = self.sizes.pop(obj_id)
+            self.small_bytes_occupied -= sz
             self.freq.pop(obj_id, None)
         elif obj_id in self.in_main:
-            self.main_q.remove(obj_id)
+            del self.main_od[obj_id]
             self.in_main.discard(obj_id)
-            del self.sizes[obj_id]
+            sz = self.sizes.pop(obj_id)
+            self.main_bytes_occupied -= sz
             self.freq.pop(obj_id, None)
         self._ghost_remove_id(obj_id)
 
@@ -212,15 +225,17 @@ def remove_hook(data: Clock2QPlusCache, obj_id: int) -> None:
 
 
 def free_hook(data: Clock2QPlusCache) -> None:
-    data.small_q.clear()
-    data.main_q.clear()
-    data.ghost_q.clear()
+    data.small_od.clear()
+    data.main_od.clear()
+    data.ghost_od.clear()
     data.in_small.clear()
     data.in_main.clear()
     data.sizes.clear()
     data.freq.clear()
-    data.ghost_sizes.clear()
     data.ghost_bytes = 0
+    data.small_bytes_occupied = 0
+    data.main_bytes_occupied = 0
+    data.has_evicted = False
 
 
 if __name__ == "__main__":
