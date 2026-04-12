@@ -141,27 +141,27 @@ class WTinyLFUCache:
         self._remove_from_maps(obj_id)
 
 
-def cache_init_hook(common_cache_params: CommonCacheParams) -> WTinyLFUCache:
+def init_hook(common_cache_params: CommonCacheParams) -> WTinyLFUCache:
     return WTinyLFUCache(common_cache_params.cache_size)
 
 
-def cache_hit_hook(data: WTinyLFUCache, req: Request) -> None:
+def hit_hook(data: WTinyLFUCache, req: Request) -> None:
     data.on_hit(req)
 
 
-def cache_miss_hook(data: WTinyLFUCache, req: Request) -> None:
+def miss_hook(data: WTinyLFUCache, req: Request) -> None:
     data.on_miss(req)
 
 
-def cache_eviction_hook(data: WTinyLFUCache, req: Request) -> int:
+def eviction_hook(data: WTinyLFUCache, req: Request) -> int:
     return data.evict(req)
 
 
-def cache_remove_hook(data: WTinyLFUCache, obj_id: int) -> None:
+def remove_hook(data: WTinyLFUCache, obj_id: int) -> None:
     data.on_remove(obj_id)
 
 
-def cache_free_hook(data: WTinyLFUCache) -> None:
+def free_hook(data: WTinyLFUCache) -> None:
     data.window.clear()
     data.main.clear()
     data.sizes.clear()
@@ -174,12 +174,12 @@ if __name__ == "__main__":
 
     plugin_cache = PluginCache(
         cache_size=1024 * 1024,  # 1 MB
-        cache_init_hook=cache_init_hook,
-        cache_hit_hook=cache_hit_hook,
-        cache_miss_hook=cache_miss_hook,
-        cache_eviction_hook=cache_eviction_hook,
-        cache_remove_hook=cache_remove_hook,
-        cache_free_hook=cache_free_hook,
+        cache_init_hook=init_hook,
+        cache_hit_hook=hit_hook,
+        cache_miss_hook=miss_hook,
+        cache_eviction_hook=eviction_hook,
+        cache_remove_hook=remove_hook,
+        cache_free_hook=free_hook,
         cache_name="wtinylfu",
     )
 

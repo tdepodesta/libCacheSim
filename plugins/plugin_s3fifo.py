@@ -82,16 +82,17 @@ class S3FifoCache:
         oid = req.obj_id
         hit_ghost = self._ghost_remove_id(oid)
 
-        # Native S3FIFO refuses insert when obj_size >= small_fifo capacity; PluginCache
-        # uses default can_insert (fits total cache only). Admit oversize objects to main.
-        if req.obj_size >= self.small_max:
+        # Match S3FIFO_insert order: ghost hit → main; else refuse if obj cannot
+        # enter small FIFO (same as S3FIFO_can_insert small-fifo cap).
+        if hit_ghost:
             self._admit_main(oid, req.obj_size)
             self.freq[oid] = 0
             return
 
-        if hit_ghost:
-            self._admit_main(oid, req.obj_size)
-        elif not self.has_evicted and self._small_bytes() >= self.small_max:
+        if req.obj_size >= self.small_max:
+            return
+
+        if not self.has_evicted and self._small_bytes() >= self.small_max:
             self._admit_main(oid, req.obj_size)
         else:
             self._admit_small(oid, req.obj_size)
@@ -170,27 +171,27 @@ class S3FifoCache:
         self._ghost_remove_id(obj_id)
 
 
-def cache_init_hook(common_cache_params: CommonCacheParams) -> S3FifoCache:
+def init_hook(common_cache_params: CommonCacheParams) -> S3FifoCache:
     return S3FifoCache(common_cache_params.cache_size)
 
 
-def cache_hit_hook(data: S3FifoCache, req: Request) -> None:
+def hit_hook(data: S3FifoCache, req: Request) -> None:
     data.on_hit(req)
 
 
-def cache_miss_hook(data: S3FifoCache, req: Request) -> None:
+def miss_hook(data: S3FifoCache, req: Request) -> None:
     data.on_miss(req)
 
 
-def cache_eviction_hook(data: S3FifoCache, req: Request) -> int:
+def eviction_hook(data: S3FifoCache, req: Request) -> int:
     return data.evict(req)
 
 
-def cache_remove_hook(data: S3FifoCache, obj_id: int) -> None:
+def remove_hook(data: S3FifoCache, obj_id: int) -> None:
     data.on_remove(obj_id)
 
 
-def cache_free_hook(data: S3FifoCache) -> None:
+def free_hook(data: S3FifoCache) -> None:
     data.small_q.clear()
     data.main_q.clear()
     data.ghost_q.clear()
@@ -209,12 +210,12 @@ if __name__ == "__main__":
 
     plugin_cache = PluginCache(
         cache_size=1024 * 1024,
-        cache_init_hook=cache_init_hook,
-        cache_hit_hook=cache_hit_hook,
-        cache_miss_hook=cache_miss_hook,
-        cache_eviction_hook=cache_eviction_hook,
-        cache_remove_hook=cache_remove_hook,
-        cache_free_hook=cache_free_hook,
+        cache_init_hook=init_hook,
+        cache_hit_hook=hit_hook,
+        cache_miss_hook=miss_hook,
+        cache_eviction_hook=eviction_hook,
+        cache_remove_hook=remove_hook,
+        cache_free_hook=free_hook,
         cache_name="s3fifo",
     )
 
